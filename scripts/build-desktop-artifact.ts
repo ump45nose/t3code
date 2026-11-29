@@ -2856,6 +2856,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
     ],
   };
+  const electronDist = yield* Config.String("T3CODE_ELECTRON_DIST").pipe(Config.option);
+  if (Option.isSome(electronDist)) buildConfig.electronDist = electronDist.value;
   const updateChannel = resolveDesktopUpdateChannel(version);
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
