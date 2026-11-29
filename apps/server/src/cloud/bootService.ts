@@ -891,15 +891,32 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 
   const windowsVariable = (name: string) =>
     platform === "win32" ? Config.String(name).pipe(Config.withDefault("")) : Config.succeed("");
+  const windowsSystemRoot =
+    (yield* windowsVariable("SystemRoot")) || (yield* windowsVariable("windir")) || "C:\\Windows";
+  // OpenSSH can set USERDOMAIN to WORKGROUP even for a local Windows account.
+  // Use the identity of the actual process token so updates find the existing task.
+  const windowsAccount =
+    platform === "win32"
+      ? yield* runner
+          .run({
+            command: `${windowsSystemRoot}\\System32\\whoami.exe`,
+            args: [],
+            timeout: Duration.seconds(5),
+          })
+          .pipe(
+            Effect.map((result) =>
+              result.code === 0 ? /^([^\\]+)\\([^\\]+)$/.exec(result.stdout.trim()) : null,
+            ),
+            Effect.orElseSucceed(() => null),
+          )
+      : null;
+  const windowsDomain = windowsAccount?.[1] ?? (yield* windowsVariable("USERDOMAIN"));
+  const windowsUserName = windowsAccount?.[2] ?? (yield* windowsVariable("USERNAME"));
   const windowsSession: WindowsSession = {
     localAppData: yield* windowsVariable("LOCALAPPDATA"),
-    userId: `${yield* windowsVariable("USERDOMAIN")}\\${yield* windowsVariable("USERNAME")}`,
-    taskName: serviceTaskName(
-      yield* windowsVariable("USERDOMAIN"),
-      yield* windowsVariable("USERNAME"),
-    ),
-    systemRoot:
-      (yield* windowsVariable("SystemRoot")) || (yield* windowsVariable("windir")) || "C:\\Windows",
+    userId: `${windowsDomain}\\${windowsUserName}`,
+    taskName: serviceTaskName(windowsDomain, windowsUserName),
+    systemRoot: windowsSystemRoot,
   };
   // The unit is per user, so the launcher to stop is the one serving the installed unit's home.
   const launcherLockPath = (unit: Option.Option<string>) =>
