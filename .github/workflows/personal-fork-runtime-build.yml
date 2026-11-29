@@ -1,0 +1,82 @@
+name: Personal fork runtime build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact nightly package version
+        required: true
+        type: string
+      recipient:
+        description: Public age recipient for encrypted delivery artifacts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+            key: linux-x64
+            rust: x86_64-unknown-linux-gnu
+            exe: t3-resource-monitor
+          - os: windows-2025
+            platform: win
+            key: win32-x64
+            rust: x86_64-pc-windows-msvc
+            exe: t3-resource-monitor.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP_VERSION: ${{ inputs.version }}
+      AGE_RECIPIENT: ${{ inputs.recipient }}
+      T3CODE_TELEMETRY_CHANNEL: dev
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate delivery inputs
+        run: |
+          [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]
+          [[ "$AGE_RECIPIENT" =~ ^age1[0-9a-z]+$ ]]
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.14.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config patchelf libatomic1
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build server and web bundle
+        run: pnpm exec vp run --filter t3 build
+      - name: Build native resource monitor
+        run: |
+          rustup target add "${{ matrix.rust }}"
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust }}"
+          mkdir -p "delivery-resource-monitor/${{ matrix.key }}"
+          cp "native/resource-monitor/target/${{ matrix.rust }}/release/${{ matrix.exe }}" "delivery-resource-monitor/${{ matrix.key }}/${{ matrix.exe }}"
+      - name: Build native runtime
+        run: pnpm exec node apps/server/scripts/cli.ts build-exe --verbose
+      - name: Package runtime
+        run: pnpm exec node scripts/build-cli-archive.ts --platform "${{ matrix.platform }}" --arch x64 --version "$APP_VERSION" --resource-monitor-dir delivery-resource-monitor --output-dir delivery-out
+      - name: Encrypt private delivery artifact
+        run: |
+          mkdir -p delivery-encrypted
+          for archive in delivery-out/*; do
+            go run filippo.io/age/cmd/age@v1.2.1 -r "$AGE_RECIPIENT" -o "delivery-encrypted/$(basename "$archive").age" "$archive"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.key }}-${{ inputs.version }}
+          path: delivery-encrypted/
+          retention-days: 1
+          if-no-files-found: error
