@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Native Dirent and lstat preserve directory-entry and symlink semantics.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -17,7 +18,10 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { parse as parseYamlDocument } from "yaml";
+
+const isSkillLibraryError = Schema.is(SkillLibraryError);
 
 const MAX_SKILL_BYTES = 2 * 1024 * 1024;
 const MAX_BUNDLE_BYTES = 10 * 1024 * 1024;
@@ -214,7 +218,7 @@ export const listSkillLibrary = Effect.fn("SkillLibrary.list")(function* (
       return { libraryPath, exists: true, skills };
     },
     catch: (cause) =>
-      cause instanceof SkillLibraryError
+      isSkillLibraryError(cause)
         ? cause
         : new SkillLibraryError({
             message: `Failed to read skill library at '${libraryPath}'.`,
@@ -258,7 +262,7 @@ export const readSkillLibraryBundle = Effect.fn("SkillLibrary.readBundle")(funct
       return { libraryPath, skills };
     },
     catch: (cause) =>
-      cause instanceof SkillLibraryError
+      isSkillLibraryError(cause)
         ? cause
         : new SkillLibraryError({
             message: `Failed to read skills from '${libraryPath}'.`,
@@ -336,7 +340,7 @@ export const injectSkills = Effect.fn("SkillLibrary.inject")(function* (
       return { results };
     },
     catch: (cause) =>
-      cause instanceof SkillLibraryError
+      isSkillLibraryError(cause)
         ? cause
         : new SkillLibraryError({
             message: "Failed to inject skills.",
