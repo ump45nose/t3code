@@ -3,7 +3,7 @@ import {
   managedUpdatesMessage,
   type ManagedPolicyDocument,
 } from "@t3tools/contracts";
-import type { CliReleaseChannel } from "@t3tools/shared/cliRelease";
+import { CLI_RELEASE_BUILD_FEED_URL, type CliReleaseChannel } from "@t3tools/shared/cliRelease";
 
 /**
  * The update mirror the policy sends updates to, or `undefined` for the public releases. It wins
@@ -14,6 +14,16 @@ export function managedUpdateMirror(document: ManagedPolicyDocument | undefined)
   return feedUrl === undefined || document === undefined
     ? undefined
     : { organization: document.organization, feedUrl };
+}
+
+/** A managed mirror wins over the private feed baked into a fork build. */
+export function releaseUpdateMirror(document: ManagedPolicyDocument | undefined) {
+  return (
+    managedUpdateMirror(document) ??
+    (CLI_RELEASE_BUILD_FEED_URL === undefined
+      ? undefined
+      : { organization: "T3 Code fork", feedUrl: CLI_RELEASE_BUILD_FEED_URL })
+  );
 }
 
 /**

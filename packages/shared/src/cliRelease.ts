@@ -8,6 +8,13 @@ export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITOR
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
 
+declare const __T3CODE_BUILD_UPDATE_FEED_URL__: string | undefined;
+/** A private feed supplied by the packager, without committing machine configuration. */
+export const CLI_RELEASE_BUILD_FEED_URL =
+  typeof __T3CODE_BUILD_UPDATE_FEED_URL__ === "undefined"
+    ? undefined
+    : __T3CODE_BUILD_UPDATE_FEED_URL__.trim() || undefined;
+
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
 // and with the SSH runner's host check in packages/ssh/src/tunnel.ts.
 // Node single-executables do not support darwin-x64 and segfault at startup.
