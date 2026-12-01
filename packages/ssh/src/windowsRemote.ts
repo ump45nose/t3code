@@ -53,7 +53,11 @@ export const WINDOWS_POWERSHELL_STDIN_ARGS: ReadonlyArray<string> =
 export const WINDOWS_CONTROL_MASTER_KEEPALIVE_ARGS: ReadonlyArray<string> =
   buildPowerShellEncodedCommandArgs("[Console]::In.ReadToEnd() | Out-Null");
 
+export const WINDOWS_POSIX_SHELL_SENTINEL = "T3_REMOTE_HOST_IS_WINDOWS";
+
 const WINDOWS_SHELL_ERROR_PATTERNS: ReadonlyArray<RegExp> = [
+  // POSIX shell (Git Bash / MSYS2 / Cygwin) running on a Windows OpenSSH host
+  new RegExp(WINDOWS_POSIX_SHELL_SENTINEL),
   // cmd.exe when `sh` is missing or when `|` inside `sh -c '...'` is split by cmd.exe
   /is not recognized as an internal or external command/i,
   /operable program or batch file/i,
@@ -394,16 +398,63 @@ try {
     $remotePort = (($picked | Select-Object -First 1) -as [string]).Trim()
     Remove-Item -Force -Path $LogFile, $ErrLogFile -ErrorAction SilentlyContinue
 
-    $prevNoBrowser = $env:T3CODE_NO_BROWSER
-    $env:T3CODE_NO_BROWSER = "1"
+    $serveArgs = @($t3Prefix) + @("serve", "--host", "127.0.0.1", "--port", $remotePort, "--base-dir", $T3Home)
+    $startPidFile = Join-Path $StateDir "start.pid"
+    Remove-Item -Force -Path $startPidFile -ErrorAction SilentlyContinue
+    $startedPid = 0
     try {
-      $serveArgs = @($t3Prefix) + @("serve", "--host", "127.0.0.1", "--port", $remotePort, "--base-dir", $T3Home)
-      $proc = Start-Process -FilePath $t3Exe -ArgumentList $serveArgs -WindowStyle Hidden -RedirectStandardOutput $LogFile -RedirectStandardError $ErrLogFile -PassThru
+      $launchCfg = @{
+        filePath = $t3Exe
+        args = $serveArgs
+        outLog = $LogFile
+        errLog = $ErrLogFile
+        pidFile = $startPidFile
+      } | ConvertTo-Json -Compress
+      $launchCfgB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($launchCfg))
+      $innerScript = @'
+$c = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("__T3_LAUNCH_CFG__")) | ConvertFrom-Json
+$env:T3CODE_NO_BROWSER = "1"
+$p = Start-Process -FilePath $c.filePath -ArgumentList ([string[]]@($c.args)) -WindowStyle Hidden -RedirectStandardOutput $c.outLog -RedirectStandardError $c.errLog -PassThru
+[System.IO.File]::WriteAllText($c.pidFile, $p.Id.ToString())
+'@.Replace("__T3_LAUNCH_CFG__", $launchCfgB64)
+      $innerEnc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($innerScript))
+      $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+      $wmiRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $innerEnc"
+        ProcessStartupInformation = $startup
+      }
+      if ($wmiRes.ReturnValue -eq 0) {
+        $startDeadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $startDeadline) {
+          if (Test-Path $startPidFile) {
+            $rawPid = (Get-Content -Path $startPidFile -Raw -ErrorAction SilentlyContinue)
+            $parsedPid = 0
+            if ($null -ne $rawPid -and [int]::TryParse($rawPid.Trim(), [ref]$parsedPid) -and $parsedPid -gt 0) {
+              $startedPid = $parsedPid
+              break
+            }
+          }
+          Start-Sleep -Milliseconds 100
+        }
+      }
+    } catch {
+      $startedPid = 0
     } finally {
-      if ($null -eq $prevNoBrowser) { Remove-Item Env:T3CODE_NO_BROWSER -ErrorAction SilentlyContinue } else { $env:T3CODE_NO_BROWSER = $prevNoBrowser }
+      Remove-Item -Force -Path $startPidFile -ErrorAction SilentlyContinue
     }
 
-    $remotePid = "$($proc.Id)"
+    if ($startedPid -le 0) {
+      $prevNoBrowser = $env:T3CODE_NO_BROWSER
+      $env:T3CODE_NO_BROWSER = "1"
+      try {
+        $proc = Start-Process -FilePath $t3Exe -ArgumentList $serveArgs -WindowStyle Hidden -RedirectStandardOutput $LogFile -RedirectStandardError $ErrLogFile -PassThru
+        $startedPid = $proc.Id
+      } finally {
+        if ($null -eq $prevNoBrowser) { Remove-Item Env:T3CODE_NO_BROWSER -ErrorAction SilentlyContinue } else { $env:T3CODE_NO_BROWSER = $prevNoBrowser }
+      }
+    }
+
+    $remotePid = "$startedPid"
     $remoteManaged = "managed"
     Write-Line $PidFile $remotePid
     Write-Line $PortFile $remotePort
@@ -415,7 +466,7 @@ try {
     }
 
     if ((Wait-Ready $remotePort ${options.readyTimeoutMs}) -ne 0) {
-      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      Stop-Process -Id $startedPid -Force -ErrorAction SilentlyContinue
       Remove-Item -Force -Path $PidFile, $PortFile, $ManagedFile -ErrorAction SilentlyContinue
       $tail = ""
       if (Test-Path $ErrLogFile) { $tail += (Get-Content -Path $ErrLogFile -Tail 40 -ErrorAction SilentlyContinue) -join "\`n" }

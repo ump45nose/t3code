@@ -60,6 +60,7 @@ import {
   isWindowsRemoteShellError,
   type RemoteHostKind,
   WINDOWS_CONTROL_MASTER_KEEPALIVE_ARGS,
+  WINDOWS_POSIX_SHELL_SENTINEL,
   WINDOWS_POWERSHELL_STDIN_ARGS,
 } from "./windowsRemote.ts";
 
@@ -649,7 +650,21 @@ const REMOTE_ENSURE_T3_HOME_SCRIPT = `if [ -L "$HOME/.t3" ] && [ ! -e "$HOME/.t3
   (cd "$HOME" && mkdir -p "$(readlink .t3)")
 fi`;
 
+// Git Bash / MSYS2 / Cygwin on Windows accept `sh -c`, but `nohup ... &` stays bound
+// to the OpenSSH session handles/job object. Reject them so the caller uses PowerShell.
+const REMOTE_REJECT_WINDOWS_POSIX_SHELL_SCRIPT = `if [ "\${OS:-}" = "Windows_NT" ]; then
+  printf '${WINDOWS_POSIX_SHELL_SENTINEL}\\n' >&2
+  exit 125
+fi
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*)
+    printf '${WINDOWS_POSIX_SHELL_SENTINEL}\\n' >&2
+    exit 125
+    ;;
+esac`;
+
 const REMOTE_LAUNCH_SCRIPT = `set -eu
+${REMOTE_REJECT_WINDOWS_POSIX_SHELL_SCRIPT}
 @@T3_NODE_ENV_SCRIPT@@
 STATE_KEY="$1"
 LAUNCHER_ID="\${2:-}"
@@ -1118,6 +1133,7 @@ printf '{"remotePort":%s,"serverKind":"%s"}\\n' "$REMOTE_PORT" "\${REMOTE_MANAGE
 `;
 
 const REMOTE_PAIRING_SCRIPT = `set -eu
+${REMOTE_REJECT_WINDOWS_POSIX_SHELL_SCRIPT}
 STATE_DIR="$HOME/.t3/ssh-launch/@@T3_STATE_KEY@@"
 DEFAULT_SERVER_HOME="$HOME/.t3"
 RUNNER_FILE="$STATE_DIR/run-t3.sh"
@@ -1132,6 +1148,7 @@ PAIRING_BASE_DIR="$DEFAULT_SERVER_HOME"
 `;
 
 const REMOTE_STOP_SCRIPT = `set -eu
+${REMOTE_REJECT_WINDOWS_POSIX_SHELL_SCRIPT}
 STATE_DIR="$HOME/.t3/ssh-launch/@@T3_STATE_KEY@@"
 PID_FILE="$STATE_DIR/pid"
 PORT_FILE="$STATE_DIR/port"
@@ -1163,6 +1180,7 @@ printf '{"stopped":true}\\n'
 `;
 
 const REMOTE_LOG_TAIL_SCRIPT = `set -eu
+${REMOTE_REJECT_WINDOWS_POSIX_SHELL_SCRIPT}
 STATE_DIR="$HOME/.t3/ssh-launch/@@T3_STATE_KEY@@"
 LOG_FILE="$STATE_DIR/server.log"
 if [ -f "$LOG_FILE" ]; then
@@ -1550,20 +1568,28 @@ const readRemoteServerLogTail = Effect.fn("ssh/tunnel.readRemoteServerLogTail")(
     ...(input?.batchMode === undefined ? {} : { batchMode: input.batchMode }),
     ...(input?.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
   };
+  const runWindowsLogTail = () =>
+    runSshCommand(target, {
+      remoteCommandArgs: WINDOWS_POWERSHELL_STDIN_ARGS,
+      stdin: buildWindowsRemoteLogTailScript(stateKey),
+      timeoutMs: 10_000,
+      ...authFields,
+    });
   const result =
     remoteHostKind === "windows"
-      ? yield* runSshCommand(target, {
-          remoteCommandArgs: WINDOWS_POWERSHELL_STDIN_ARGS,
-          stdin: buildWindowsRemoteLogTailScript(stateKey),
-          timeoutMs: 10_000,
-          ...authFields,
-        })
+      ? yield* runWindowsLogTail()
       : yield* runSshCommand(target, {
           remoteCommandArgs: ["sh", "-s"],
           stdin: buildRemoteLogTailScript(stateKey),
           timeoutMs: 10_000,
           ...authFields,
-        });
+        }).pipe(
+          Effect.catchIf(
+            (error): error is SshCommandError =>
+              error._tag === "SshCommandError" && isWindowsRemoteShellError(error),
+            () => runWindowsLogTail(),
+          ),
+        );
   return result.stdout.trim();
 });
 
